@@ -5,9 +5,11 @@ import json
 import mimetypes
 import html
 import re
+import socket
 import sqlite3
 import struct
 import threading
+import time
 import uuid
 import urllib.parse
 import zlib
@@ -40,6 +42,7 @@ from .cover_cache import (
     prebuild_prioritized_cover_indexes,
     read_cover_index,
 )
+from .library_art import backfill_library_art
 from .photo_ingest import IMAGE_SUFFIXES, PhotoIngestError, detect_photo_candidates
 from .providers import ProviderError, get_provider
 from .review import INTAKE_FIELDS, read_review, write_review
@@ -275,6 +278,63 @@ def _row_value(row: Any, key: str, default: str = "") -> str:
     return default if value is None else str(value)
 
 
+def _metadata(row: Any) -> dict[str, Any]:
+    try:
+        raw = _row_value(row, "metadata_json")
+    except Exception:
+        raw = ""
+    try:
+        data = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _local_cover_path(row: Any) -> str:
+    metadata = _metadata(row)
+    cover_path = str(metadata.get("cover_path") or metadata.get("cover_index_path") or "")
+    if cover_path:
+        return cover_path
+    review_notes = metadata.get("review_notes")
+    if isinstance(review_notes, str):
+        marker = "cover_path="
+        if marker in review_notes:
+            return review_notes.split(marker, 1)[1].split(";", 1)[0].strip()
+        try:
+            notes_data = json.loads(review_notes)
+        except (TypeError, ValueError):
+            return ""
+        if isinstance(notes_data, dict):
+            return str(notes_data.get("cover_index_path") or notes_data.get("cover_path") or "")
+    return ""
+
+
+def _cover_src(row: Any) -> str:
+    cover_url = _row_value(row, "cover_url")
+    if cover_url:
+        return cover_url
+    cover_path = _local_cover_path(row)
+    if cover_path:
+        return f"/media?path={urllib.parse.quote(cover_path)}"
+    return ""
+
+
+def _platform_choices(current_platform: str, platform_options: list[str]) -> list[str]:
+    choices: list[str] = []
+
+    def add(value: str) -> None:
+        cleaned = value.strip()
+        if cleaned and cleaned not in choices:
+            choices.append(cleaned)
+
+    add(current_platform)
+    for part in current_platform.split(","):
+        add(part)
+    for platform in platform_options:
+        add(platform)
+    return choices
+
+
 def _release_year(row: Any) -> int | None:
     release_date = _row_value(row, "release_date")
     if len(release_date) >= 4 and release_date[:4].isdigit():
@@ -483,6 +543,28 @@ def _handler_type(handler: Any) -> Any:
     return handler if isinstance(handler, type) else type(handler)
 
 
+def _lan_ip() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        return "unknown"
+    finally:
+        sock.close()
+
+
+def _health_payload() -> bytes:
+    return json.dumps(
+        {
+            "status": "ok",
+            "app": "game-collection",
+            "time": int(time.time()),
+        },
+        ensure_ascii=True,
+    ).encode("utf-8")
+
+
 def _layout(title: str, body: str) -> bytes:
     page = f"""<!doctype html>
 <html lang="en">
@@ -635,6 +717,64 @@ def _layout(title: str, body: str) -> bytes:
     .button-icon {{
       font-size: 17px;
       line-height: 1;
+    }}
+    .spinner {{
+      width: 18px;
+      height: 18px;
+      border: 2px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 50%;
+      display: inline-block;
+      flex: 0 0 auto;
+      animation: spin 760ms linear infinite;
+    }}
+    .button-spinner {{
+      display: none;
+    }}
+    .is-working .button-icon {{
+      display: none;
+    }}
+    .is-working .button-spinner {{
+      display: inline-block;
+    }}
+    .working-overlay {{
+      position: fixed;
+      left: 50%;
+      bottom: calc(82px + env(safe-area-inset-bottom));
+      z-index: 20;
+      transform: translateX(-50%) translateY(12px);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      max-width: min(420px, calc(100vw - 32px));
+      padding: 12px 14px;
+      border-radius: 8px;
+      background: rgba(17, 24, 32, 0.94);
+      color: #f8fafc;
+      font-weight: 800;
+      box-shadow: 0 18px 38px rgba(0, 0, 0, 0.26);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 150ms ease, transform 150ms ease;
+    }}
+    body[data-working="true"] .working-overlay {{
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }}
+    .match-control.is-loading::after {{
+      content: "";
+      position: absolute;
+      right: 10px;
+      top: 10px;
+      width: 16px;
+      height: 16px;
+      border: 2px solid #6b7682;
+      border-right-color: transparent;
+      border-radius: 50%;
+      animation: spin 760ms linear infinite;
+    }}
+    @keyframes spin {{
+      to {{ transform: rotate(360deg); }}
     }}
     input[type="file"] {{
       min-height: 54px;
@@ -793,6 +933,7 @@ def _layout(title: str, body: str) -> bytes:
       grid-auto-flow: column;
       grid-auto-columns: 154px;
       gap: 12px;
+      align-items: start;
       overflow-x: auto;
       padding: 12px max(24px, calc((100vw - 1180px) / 2 + 24px)) 18px;
       scroll-snap-type: x mandatory;
@@ -804,8 +945,12 @@ def _layout(title: str, body: str) -> bytes:
       color: #f8fafc;
       text-decoration: none;
       display: grid;
+      grid-template-rows: auto minmax(32px, auto) auto;
       gap: 8px;
       min-width: 0;
+      width: 154px;
+      max-width: 154px;
+      contain: layout paint;
     }}
     .poster {{
       width: 100%;
@@ -836,6 +981,8 @@ def _layout(title: str, body: str) -> bytes:
       color: #c8d3dd;
       text-align: center;
       font-weight: 800;
+      line-height: 1.22;
+      overflow-wrap: anywhere;
       background: linear-gradient(145deg, #25313d, #3b4450);
     }}
     .game-card-title {{
@@ -844,6 +991,8 @@ def _layout(title: str, body: str) -> bytes:
       font-weight: 800;
       line-height: 1.22;
       min-height: 32px;
+      max-height: 48px;
+      overflow: hidden;
       overflow-wrap: anywhere;
     }}
     .game-card-meta {{
@@ -853,9 +1002,13 @@ def _layout(title: str, body: str) -> bytes:
       color: #b9c5cf;
       font-size: 11px;
       font-weight: 700;
+      max-height: 48px;
+      min-width: 0;
+      overflow: hidden;
     }}
     .mini-pill {{
       display: inline-flex;
+      min-width: 0;
       max-width: 100%;
       padding: 2px 6px;
       border-radius: 999px;
@@ -884,13 +1037,23 @@ def _layout(title: str, body: str) -> bytes:
     .badge.sold {{ background: #eee3d5; color: var(--warn); }}
     .detail {{
       display: grid;
-      grid-template-columns: 220px minmax(0, 1fr);
-      gap: 22px;
+      grid-template-columns: minmax(180px, 280px) minmax(360px, 1fr);
+      gap: 24px;
       align-items: start;
+      max-width: 1060px;
     }}
     .cover-stack {{
       display: grid;
       gap: 12px;
+      min-width: 0;
+    }}
+    .detail-main {{
+      display: grid;
+      gap: 16px;
+      min-width: 0;
+    }}
+    .detail-main .review-state-grid {{
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
     }}
     .metadata-list {{
       display: grid;
@@ -1264,6 +1427,10 @@ def _layout(title: str, body: str) -> bytes:
         padding-left: 16px;
         padding-right: 16px;
       }}
+      .game-card {{
+        width: 132px;
+        max-width: 132px;
+      }}
       form.filters, .detail, .grid, .metadata-list, .ingest-summary-grid, .manual-review-form, .single-review, .review-state-grid {{ grid-template-columns: 1fr; }}
       table, thead, tbody, tr, th, td {{ display: block; }}
       thead {{ display: none; }}
@@ -1322,6 +1489,55 @@ def _layout(title: str, body: str) -> bytes:
         '"': "&quot;",
         "'": "&#39;"
       }}[char]));
+    }}
+
+    function buttonText(button) {{
+      return Array.from(button?.childNodes || [])
+        .filter((node) => node.nodeType === Node.TEXT_NODE)
+        .map((node) => node.textContent.trim())
+        .filter(Boolean)
+        .join(" ");
+    }}
+
+    function workingMessageFor(element) {{
+      const explicit = element?.dataset?.workingLabel || element?.closest("form")?.dataset?.workingLabel;
+      if (explicit) return explicit;
+      const text = buttonText(element);
+      return text ? `${{text}}...` : "Working...";
+    }}
+
+    function ensureButtonSpinner(button) {{
+      if (!button || button.querySelector(".button-spinner")) return;
+      const spinner = document.createElement("span");
+      spinner.className = "spinner button-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      button.prepend(spinner);
+    }}
+
+    function startWorking(message, element) {{
+      document.body.dataset.working = "true";
+      const label = document.querySelector("[data-role='working-label']");
+      if (label) label.textContent = message || "Working...";
+      if (element?.matches?.("button, .button")) {{
+        ensureButtonSpinner(element);
+        element.classList.add("is-working");
+        element.setAttribute("aria-busy", "true");
+        if (element.tagName === "BUTTON") element.disabled = true;
+      }}
+    }}
+
+    function stopWorking() {{
+      document.body.dataset.working = "false";
+      document.querySelectorAll(".is-working").forEach((element) => {{
+        element.classList.remove("is-working");
+        element.removeAttribute("aria-busy");
+        if (element.tagName === "BUTTON") element.disabled = false;
+      }});
+    }}
+
+    function setControlLoading(input, loading) {{
+      const control = input?.closest?.(".match-control");
+      if (control) control.classList.toggle("is-loading", Boolean(loading));
     }}
 
     function setField(row, field, value) {{
@@ -1469,29 +1685,34 @@ def _layout(title: str, body: str) -> bytes:
         if (panel) panel.hidden = true;
         return [];
       }}
-      const response = await fetch(`/matches?platform=${{encodeURIComponent(platform)}}&q=${{encodeURIComponent(q)}}`);
-      if (!response.ok) {{
-        panel.hidden = true;
-        return [];
-      }}
-      const matches = await response.json();
-      matchSuggestionState.set(row, matches);
-      panel.innerHTML = matches.map((match, index) => `
-        <button class="match-option" type="button" data-row="${{row}}" data-index="${{index}}">
-          <span>${{match.title}}</span>
-          <small>${{match.release_date || ""}}</small>
-        </button>
-      `).join("");
-      panel.hidden = matches.length === 0;
-      panel.querySelectorAll(".match-option").forEach((button) => {{
-        button.addEventListener("mousedown", (event) => {{
-          event.preventDefault();
-          const selected = matchSuggestionState.get(row)?.[Number(button.dataset.index)];
-          if (selected) applyMatch(row, selected);
+      setControlLoading(input, true);
+      try {{
+        const response = await fetch(`/matches?platform=${{encodeURIComponent(platform)}}&q=${{encodeURIComponent(q)}}`);
+        if (!response.ok) {{
           panel.hidden = true;
+          return [];
+        }}
+        const matches = await response.json();
+        matchSuggestionState.set(row, matches);
+        panel.innerHTML = matches.map((match, index) => `
+          <button class="match-option" type="button" data-row="${{row}}" data-index="${{index}}">
+            <span>${{match.title}}</span>
+            <small>${{match.release_date || ""}}</small>
+          </button>
+        `).join("");
+        panel.hidden = matches.length === 0;
+        panel.querySelectorAll(".match-option").forEach((button) => {{
+          button.addEventListener("mousedown", (event) => {{
+            event.preventDefault();
+            const selected = matchSuggestionState.get(row)?.[Number(button.dataset.index)];
+            if (selected) applyMatch(row, selected);
+            panel.hidden = true;
+          }});
         }});
-      }});
-      return matches;
+        return matches;
+      }} finally {{
+        setControlLoading(input, false);
+      }}
     }}
 
     function installMatchInput(input) {{
@@ -1582,28 +1803,33 @@ def _layout(title: str, body: str) -> bytes:
         if (panel) panel.hidden = true;
         return [];
       }}
-      const response = await fetch(`/matches?platform=${{encodeURIComponent(platform)}}&q=${{encodeURIComponent(q)}}`);
-      if (!response.ok) {{
-        panel.hidden = true;
-        return [];
-      }}
-      manualMatchSuggestions = await response.json();
-      panel.innerHTML = manualMatchSuggestions.map((match, index) => `
-        <button class="match-option" type="button" data-manual-match-index="${{index}}">
-          <span>${{escapeHtml(match.title)}}</span>
-          <small>${{escapeHtml(match.release_date || "")}}</small>
-        </button>
-      `).join("");
-      panel.hidden = manualMatchSuggestions.length === 0;
-      panel.querySelectorAll("[data-manual-match-index]").forEach((button) => {{
-        button.addEventListener("mousedown", (event) => {{
-          event.preventDefault();
-          const match = manualMatchSuggestions[Number(button.dataset.manualMatchIndex)];
-          if (match) applyManualMatch(match);
+      setControlLoading(input, true);
+      try {{
+        const response = await fetch(`/matches?platform=${{encodeURIComponent(platform)}}&q=${{encodeURIComponent(q)}}`);
+        if (!response.ok) {{
           panel.hidden = true;
+          return [];
+        }}
+        manualMatchSuggestions = await response.json();
+        panel.innerHTML = manualMatchSuggestions.map((match, index) => `
+          <button class="match-option" type="button" data-manual-match-index="${{index}}">
+            <span>${{escapeHtml(match.title)}}</span>
+            <small>${{escapeHtml(match.release_date || "")}}</small>
+          </button>
+        `).join("");
+        panel.hidden = manualMatchSuggestions.length === 0;
+        panel.querySelectorAll("[data-manual-match-index]").forEach((button) => {{
+          button.addEventListener("mousedown", (event) => {{
+            event.preventDefault();
+            const match = manualMatchSuggestions[Number(button.dataset.manualMatchIndex)];
+            if (match) applyManualMatch(match);
+            panel.hidden = true;
+          }});
         }});
-      }});
-      return manualMatchSuggestions;
+        return manualMatchSuggestions;
+      }} finally {{
+        setControlLoading(input, false);
+      }}
     }}
 
     function addManualReviewRow() {{
@@ -1758,7 +1984,26 @@ def _layout(title: str, body: str) -> bytes:
       navigator.serviceWorker.register("/service-worker.js").catch(() => {{}});
     }}
 
+    function installWorkingIndicators() {{
+      document.querySelectorAll("button[type='submit']").forEach(ensureButtonSpinner);
+      document.addEventListener("submit", (event) => {{
+        const form = event.target;
+        const submitter = event.submitter || form.querySelector("button[type='submit']");
+        startWorking(workingMessageFor(submitter || form), submitter);
+      }});
+      document.addEventListener("click", (event) => {{
+        const link = event.target.closest("a[href]");
+        if (!link || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (link.target || link.hasAttribute("download") || link.dataset.modalImage) return;
+        const url = new URL(link.href, window.location.href);
+        if (url.origin !== window.location.origin || url.href === window.location.href || url.hash) return;
+        startWorking(workingMessageFor(link), link);
+      }});
+      window.addEventListener("pageshow", stopWorking);
+    }}
+
     document.addEventListener("DOMContentLoaded", () => {{
+      installWorkingIndicators();
       installResponsiveTables();
       installMatchInputs();
       installPlatformSelectors();
@@ -1771,6 +2016,10 @@ def _layout(title: str, body: str) -> bytes:
   </script>
 </head>
 <body>
+  <div class="working-overlay" role="status" aria-live="polite">
+    <span class="spinner" aria-hidden="true"></span>
+    <span data-role="working-label">Working...</span>
+  </div>
   <header aria-label="Primary navigation">
     <a href="/" aria-label="Library">Library</a>
     <a href="/ingest" aria-label="Scan a barcode">Scan</a>
@@ -1904,6 +2153,9 @@ class CollectionHandler(BaseHTTPRequestHandler):
             size = 512 if parsed.path == "/icon-512.png" else 180
             self._send_bytes(_app_icon_png(size), content_type="image/png")
             return
+        if parsed.path == "/healthz":
+            self._send_bytes(_health_payload(), content_type="application/json; charset=utf-8", cache_control="no-store")
+            return
         if parsed.path == "/":
             self._send_html("Game Collection", self._collection(parsed.query))
             return
@@ -1961,15 +2213,29 @@ class CollectionHandler(BaseHTTPRequestHandler):
         with db.connect(self.db_path) as conn:
             if parsed.path.startswith("/items/") and parsed.path.endswith("/collection"):
                 item_id = int(parsed.path.split("/")[2])
+                game_id = int(form["game_id"])
+                game_row = db.get_game_detail(conn, game_id=game_id)
                 db.update_collection_item(
                     conn,
                     collection_item_id=item_id,
                     acquisition_status=form["acquisition_status"],
                 )
+                if game_row is not None and form.get("platform"):
+                    db.update_game_metadata(
+                        conn,
+                        game_id=game_id,
+                        title=game_row["title"],
+                        platform=form["platform"],
+                        release_date=game_row["release_date"],
+                        developer=game_row["developer"],
+                        publisher=game_row["publisher"],
+                        description=game_row["description"],
+                        cover_url=game_row["cover_url"],
+                    )
                 if form.get("play_status"):
                     db.add_playthrough(
                         conn,
-                        game_id=int(form["game_id"]),
+                        game_id=game_id,
                         play_status=form["play_status"],
                     )
                 self._redirect(f"/games/{form['game_id']}")
@@ -2219,7 +2485,7 @@ class CollectionHandler(BaseHTTPRequestHandler):
 </section>"""
 
     def _game_card(self, row: dict[str, Any]) -> str:
-        cover_url = _row_value(row, "cover_url")
+        cover_src = _cover_src(row)
         title = _row_value(row, "title")
         platform = _row_value(row, "platform")
         publisher = _row_value(row, "publisher")
@@ -2227,8 +2493,8 @@ class CollectionHandler(BaseHTTPRequestHandler):
         owning = _row_value(row, "acquisition_status")
         year = _release_year(row)
         poster = (
-            f'<img src="{_h(cover_url)}" alt="Cover art for {_h(title)}" loading="lazy">'
-            if cover_url
+            f'<img src="{_h(cover_src)}" alt="Cover art for {_h(title)}" loading="lazy">'
+            if cover_src
             else f'<div class="poster-fallback">{_h(title)}</div>'
         )
         meta_parts = [
@@ -2276,7 +2542,7 @@ class CollectionHandler(BaseHTTPRequestHandler):
   <div class="page-stack">
     <section class="panel">
       <p class="muted">Choose platforms to build local metadata indexes for title autocomplete and cover art display. Barcode caches are rebuilt from downloaded source files on this page. Cached platforms are listed first; uncached platforms are alphabetical.</p>
-      <form method="post" action="/caches">
+      <form method="post" action="/caches" data-working-label="Building caches...">
         <table>
           <thead><tr><th></th><th>Platform</th><th>Metadata Cache</th><th>Barcode Cache</th></tr></thead>
           <tbody>{''.join(rows)}</tbody>
@@ -2287,7 +2553,7 @@ class CollectionHandler(BaseHTTPRequestHandler):
     <section class="panel">
       <h2>Barcode Sources</h2>
       <p class="muted">Download public barcode source data into ignored local CSVs, then rebuild barcode caches from all downloaded source files.</p>
-      <form method="post" action="/barcode-sources">
+      <form method="post" action="/barcode-sources" data-working-label="Fetching barcode sources...">
         <div class="grid">
           <label>Source
             <select name="source">
@@ -2320,8 +2586,8 @@ class CollectionHandler(BaseHTTPRequestHandler):
     </section>
     <section class="panel">
       <h2>Library Art</h2>
-      <p class="muted">Re-query IGDB for games already in your library that do not have cover art yet. Newer games often gain artwork after the first import.</p>
-      <form method="post" action="/library-art-refresh">
+      <p class="muted">Repair missing library box art from cached cover indexes first, then query IGDB for any remaining exact or canonical title matches.</p>
+      <form method="post" action="/library-art-refresh" data-working-label="Refreshing library art...">
         <div class="actions"><button type="submit"><span class="button-icon">&#8635;</span>Refresh</button></div>
       </form>
     </section>
@@ -2402,48 +2668,14 @@ class CollectionHandler(BaseHTTPRequestHandler):
 
     def _handle_library_art_refresh(self) -> None:
         try:
-            provider = get_provider(DEFAULT_PROVIDER)
-            updated = 0
-            checked = 0
-            skipped = 0
-            seen_game_ids: set[int] = set()
-            with db.connect(self.db_path) as conn:
-                rows = [dict(row) for row in db.list_collection(conn)]
-                for row in rows:
-                    game_id = int(row["game_id"])
-                    if game_id in seen_game_ids:
-                        continue
-                    seen_game_ids.add(game_id)
-                    if row.get("cover_url"):
-                        skipped += 1
-                        continue
-                    title = row.get("title") or ""
-                    platform = row.get("platform") or None
-                    checked += 1
-                    entry = find_or_fetch_cover_entry_for_title(
-                        provider=provider,
-                        platform=platform,
-                        title=title,
-                        index_path=default_index_path(DEFAULT_PROVIDER, platform),
-                    )
-                    if not entry:
-                        continue
-                    db.update_game_metadata(
-                        conn,
-                        game_id=game_id,
-                        title=entry.title,
-                        platform=entry.platform or platform,
-                        release_date=entry.release_date or row.get("release_date"),
-                        developer=entry.developer or row.get("developer"),
-                        publisher=entry.publisher or row.get("publisher"),
-                        description=entry.description or row.get("description"),
-                        cover_url=entry.cover_url or row.get("cover_url"),
-                    )
-                    updated += 1
+            result = backfill_library_art(db_path=self.db_path, provider_name=DEFAULT_PROVIDER)
+            missed = f"; missed {len(result.missed)}" if result.missed else ""
             self._send_html(
                 "Cache Settings",
                 self._cache_settings(
-                    f"Refreshed library art: checked {checked}, updated {updated}, skipped {skipped} with existing art."
+                    "Refreshed library art: "
+                    f"checked {result.checked}, updated {result.updated}, "
+                    f"skipped {result.skipped_existing} with existing art{missed}."
                 ),
             )
         except (ProviderError, ValueError) as exc:
@@ -2479,7 +2711,7 @@ class CollectionHandler(BaseHTTPRequestHandler):
   </section>
   {notice}
   <section class="panel upload-panel">
-    <form method="post" action="/ingest" enctype="multipart/form-data">
+    <form method="post" action="/ingest" enctype="multipart/form-data" data-working-label="Scanning barcode...">
       <label>Game case barcode photo
         <input type="file" name="photos" accept="image/*" required>
       </label>
@@ -2621,7 +2853,7 @@ class CollectionHandler(BaseHTTPRequestHandler):
     <p class="page-subtitle">Confirm the barcode result visually. Change the platform or title if needed, then accept or reject this scan.</p>
   </section>
   {notice}
-  <form method="post" action="/ingest/{_h(run_id)}/review">
+  <form method="post" action="/ingest/{_h(run_id)}/review" data-working-label="Saving review...">
     {self._review_rows_table(rows)}
   </form>
 </div>
@@ -2740,8 +2972,8 @@ class CollectionHandler(BaseHTTPRequestHandler):
     <input type="hidden" name="row_{index}_decision" value="review">
     {hidden_metadata}
     <div class="single-review-actions">
-      <button type="submit" name="row_{index}_decision" value="accept" aria-label="Accept match"><span class="button-icon">&#10003;</span>Accept</button>
-      <button type="submit" class="reject" name="row_{index}_decision" value="ignore" formnovalidate aria-label="Reject match"><span class="button-icon">&#10005;</span>Reject</button>
+      <button type="submit" name="row_{index}_decision" value="accept" aria-label="Accept match" data-working-label="Adding game..."><span class="button-icon">&#10003;</span>Accept</button>
+      <button type="submit" class="reject" name="row_{index}_decision" value="ignore" formnovalidate aria-label="Reject match" data-working-label="Rejecting scan..."><span class="button-icon">&#10005;</span>Reject</button>
     </div>
   </div>
 </section>
@@ -2821,9 +3053,10 @@ class CollectionHandler(BaseHTTPRequestHandler):
             conn.close()
         if row is None:
             return _simple_page("Missing Game", "Game Not Found", "That game is not in the local collection database.")
+        cover_src = _cover_src(row)
         cover = (
-            f'<img class="cover" src="{_h(row["cover_url"])}" alt="Cover art for {_h(row["title"])}">'
-            if row["cover_url"]
+            f'<img class="cover" src="{_h(cover_src)}" alt="Cover art for {_h(row["title"])}">'
+            if cover_src
             else '<div class="cover placeholder">No cover art</div>'
         )
         ownership_options = "".join(
@@ -2833,6 +3066,11 @@ class CollectionHandler(BaseHTTPRequestHandler):
         play_options = "".join(
             f'<option value="{status}"{_selected(row["latest_play_status"], status)}>{status.title()}</option>'
             for status in PLAY_STATUSES
+        )
+        current_platform = row["platform"] or ""
+        platform_options = "".join(
+            f'<option value="{_h(platform)}"{_selected(current_platform, platform)}>{_h(platform)}</option>'
+            for platform in _platform_choices(current_platform, self.platform_options)
         )
         return f"""
 <div class="app-page">
@@ -2844,24 +3082,21 @@ class CollectionHandler(BaseHTTPRequestHandler):
   <div class="detail">
     <div class="cover-stack">
       {cover}
-      <section class="panel">
-        <dl class="metadata-list">
-          <div><dt>Release date</dt><dd>{_h(row['release_date']) or 'Unknown'}</dd></div>
-          <div class="metadata-description"><dt>Description</dt><dd>{_h(row['description']) or 'No description available.'}</dd></div>
-        </dl>
-        <div class="actions">
-          <a class="button secondary" href="/" aria-label="Back to library"><span class="button-icon">&#8592;</span>Back</a>
-          <form method="post" action="/items/{row['collection_item_id']}/delete" onsubmit="return confirm('Delete this game from your library? This removes the collection copy but keeps historical game metadata.');">
-            <button class="danger" type="submit" aria-label="Delete from library"><span class="button-icon">&#128465;</span>Delete</button>
-          </form>
-        </div>
-      </section>
+      <div class="actions">
+        <a class="button secondary" href="/" aria-label="Back to library"><span class="button-icon">&#8592;</span>Back</a>
+        <form method="post" action="/items/{row['collection_item_id']}/delete" data-working-label="Deleting game..." onsubmit="return confirm('Delete this game from your library? This removes the collection copy but keeps historical game metadata.');">
+          <button class="danger" type="submit" aria-label="Delete from library"><span class="button-icon">&#128465;</span>Delete</button>
+        </form>
+      </div>
     </div>
-    <div class="page-stack">
+    <div class="detail-main">
       <section class="panel">
-        <form method="post" action="/items/{row['collection_item_id']}/collection">
+        <form method="post" action="/items/{row['collection_item_id']}/collection" data-working-label="Saving game...">
           <input type="hidden" name="game_id" value="{game_id}">
           <div class="review-state-grid">
+            <label>Platform
+              <select name="platform">{platform_options}</select>
+            </label>
             <label>Collection State
               <select name="acquisition_status">{ownership_options}</select>
             </label>
@@ -2871,6 +3106,12 @@ class CollectionHandler(BaseHTTPRequestHandler):
           </div>
           <div class="actions"><button type="submit"><span class="button-icon">&#10003;</span>Save</button></div>
         </form>
+      </section>
+      <section class="panel">
+        <dl class="metadata-list">
+          <div><dt>Release date</dt><dd>{_h(row['release_date']) or 'Unknown'}</dd></div>
+          <div class="metadata-description"><dt>Description</dt><dd>{_h(row['description']) or 'No description available.'}</dd></div>
+        </dl>
       </section>
     </div>
   </div>
@@ -2913,5 +3154,13 @@ def serve(
         {"db_path": db_path, "platform_options": platform_options},
     )
     server = ThreadingHTTPServer((host, port), handler)
+    server.daemon_threads = True
     print(f"Serving game collection at http://{host}:{port}")
+    if host in {"0.0.0.0", ""}:
+        lan_ip = _lan_ip()
+        if lan_ip != "unknown":
+            print(f"Same-network devices can try http://{lan_ip}:{port}")
+        print(f"Health check: http://{lan_ip if lan_ip != 'unknown' else host}:{port}/healthz")
+    else:
+        print(f"Health check: http://{host}:{port}/healthz")
     server.serve_forever()

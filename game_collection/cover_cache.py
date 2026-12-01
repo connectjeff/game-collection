@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import csv
 import re
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 from .providers import GameMatch, IgdbProvider, MetadataProvider, ProviderError
+from .url_security import http_request
 
 
 INDEX_FIELDS = [
@@ -100,12 +100,16 @@ def write_cover_index(path: Path, entries: list[CoverIndexEntry]) -> None:
 
 def download_cover(url: str, out_path: Path) -> bool:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(url, headers={"User-Agent": "game-collection/0.1"})
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            out_path.write_bytes(response.read())
+        out_path.write_bytes(
+            http_request(
+                url,
+                headers={"User-Agent": "game-collection/0.1"},
+                timeout=5,
+            )
+        )
         return True
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -241,38 +245,104 @@ def find_or_fetch_cover_entry_for_title(
         return None
 
     entries = existing_entries if existing_entries is not None else read_cover_index(index_path)
-    for entry in entries:
-        if _normalize_title(entry.title) == title_key:
-            return entry
+    for query in _cover_title_queries(title):
+        query_key = _normalize_title(query)
+        for entry in entries:
+            if _normalize_title(entry.title) == query_key:
+                return entry
 
     if not isinstance(provider, IgdbProvider):
         return None
 
     covers_dir = index_path.parent / "covers"
-    matches = provider.search(title, platform=platform, limit=10)
-    for match in matches:
-        if _normalize_title(match.title) != title_key or not match.cover_url:
-            continue
-        cover_path = covers_dir / f"{match.provider_game_id}.jpg"
-        if not cover_path.exists() and not download_cover(match.cover_url, cover_path):
-            continue
-        entry = CoverIndexEntry(
-            provider=match.provider,
-            provider_game_id=match.provider_game_id,
-            title=match.title,
-            platform=match.platform or platform,
-            release_date=match.release_date,
-            developer=match.developer,
-            publisher=match.publisher,
-            description=match.description,
-            cover_url=match.cover_url,
-            cover_path=cover_path,
-        )
-        merged = [item for item in entries if item.provider_game_id != entry.provider_game_id]
-        merged.append(entry)
-        write_cover_index(index_path, merged)
-        return entry
+    for query in _cover_title_queries(title):
+        query_key = _normalize_title(query)
+        matches = provider.search(query, platform=platform, limit=10)
+        for match in matches:
+            if _normalize_title(match.title) != query_key or not match.cover_url:
+                continue
+            cover_path = covers_dir / f"{match.provider_game_id}.jpg"
+            if not cover_path.exists() and not download_cover(match.cover_url, cover_path):
+                continue
+            entry = CoverIndexEntry(
+                provider=match.provider,
+                provider_game_id=match.provider_game_id,
+                title=match.title,
+                platform=match.platform or platform,
+                release_date=match.release_date,
+                developer=match.developer,
+                publisher=match.publisher,
+                description=match.description,
+                cover_url=match.cover_url,
+                cover_path=cover_path,
+            )
+            merged = [item for item in entries if item.provider_game_id != entry.provider_game_id]
+            merged.append(entry)
+            write_cover_index(index_path, merged)
+            return entry
     return None
+
+
+def find_cached_cover_entry_for_title(
+    *,
+    provider: str,
+    title: str,
+    platform: str | None = None,
+    root: Path = Path("review/cover-indexes"),
+) -> CoverIndexEntry | None:
+    query_keys = {_normalize_title(query) for query in _cover_title_queries(title)}
+    if not query_keys:
+        return None
+    matches: list[CoverIndexEntry] = []
+    for index_path in (root / provider).glob("*/index.csv"):
+        for entry in read_cover_index(index_path):
+            if _normalize_title(entry.title) in query_keys and entry.cover_path.exists():
+                matches.append(entry)
+    if not matches:
+        return None
+    platform_key = (platform or "").casefold()
+
+    def score(entry: CoverIndexEntry) -> tuple[int, str]:
+        entry_platform = (entry.platform or "").casefold()
+        platform_score = 1
+        if platform_key and (
+            entry_platform == platform_key
+            or entry_platform in platform_key
+            or platform_key in entry_platform
+        ):
+            platform_score = 0
+        return (platform_score, entry.title.casefold())
+
+    return sorted(matches, key=score)[0]
+
+
+def _cover_title_queries(title: str) -> list[str]:
+    queries = [title.strip()]
+    normalized = re.sub(r"\s+", " ", title.strip(), flags=re.IGNORECASE)
+    replacements = [
+        (r"\bUltimate Edition\b", ""),
+        (r"\bDeluxe Edition\b", ""),
+        (r"\bGame of the Year Edition\b", ""),
+        (r"\bGOTY Edition\b", ""),
+    ]
+    candidate = normalized
+    for pattern, replacement in replacements:
+        candidate = re.sub(pattern, replacement, candidate, flags=re.IGNORECASE).strip(" :-")
+    if candidate:
+        queries.append(candidate)
+    romanized = re.sub(r"\bXv\b", "XV", candidate, flags=re.IGNORECASE)
+    if romanized:
+        queries.append(romanized)
+    if re.match(r"(?i)^witcher 3\\b", romanized):
+        queries.append(re.sub(r"(?i)^witcher 3\\s*", "The Witcher 3: ", romanized).strip())
+    seen: set[str] = set()
+    unique = []
+    for query in queries:
+        key = _normalize_title(query)
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(query)
+    return unique
 
 
 def _normalize_title(value: str) -> str:

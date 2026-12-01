@@ -15,6 +15,39 @@ class DuplicateAcceptedRow:
     play_status: str
 
 
+def _metadata_identity(row: dict[str, str]) -> tuple[str, str] | None:
+    provider_game_id = (row.get("provider_game_id") or "").strip()
+    if provider_game_id:
+        provider = (row.get("provider") or row.get("source_provider") or "barcode").strip()
+        return (provider, provider_game_id) if provider else None
+
+    source_id = (row.get("source_id") or row.get("barcode") or "").strip()
+    if not source_id:
+        return None
+    provider = (row.get("source_provider") or row.get("provider") or "barcode").strip()
+    return (provider, source_id) if provider else None
+
+
+def _cover_path_from_notes(notes: str | None) -> str:
+    text = notes or ""
+    marker = "cover_path="
+    if marker in text:
+        return text.split(marker, 1)[1].split(";", 1)[0].strip()
+    try:
+        raw = json.loads(text)
+    except (TypeError, ValueError):
+        return ""
+    return str(raw.get("cover_index_path") or raw.get("cover_path") or "")
+
+
+def _review_metadata(row: dict[str, str]) -> str:
+    cover_path = _cover_path_from_notes(row.get("notes"))
+    metadata = {"review_notes": row.get("notes")}
+    if cover_path:
+        metadata["cover_path"] = cover_path
+    return json.dumps(metadata, ensure_ascii=True)
+
+
 def import_accepted_rows(
     *,
     db_path: Path,
@@ -31,12 +64,14 @@ def import_accepted_rows(
         for row in rows:
             if row.get("decision") != "accept":
                 continue
-            if not row.get("provider") or not row.get("provider_game_id"):
+            identity = _metadata_identity(row)
+            if identity is None:
                 continue
+            provider, provider_game_id = identity
             game_id = db.upsert_game(
                 conn,
-                provider=row["provider"],
-                provider_game_id=row["provider_game_id"],
+                provider=provider,
+                provider_game_id=provider_game_id,
                 title=row.get("matched_title") or row["candidate_title"],
                 platform=row.get("platform") or None,
                 release_date=row.get("release_date") or None,
@@ -44,7 +79,7 @@ def import_accepted_rows(
                 publisher=row.get("publisher") or None,
                 description=row.get("description") or None,
                 cover_url=row.get("cover_url") or None,
-                metadata_json=json.dumps({"review_notes": row.get("notes")}, ensure_ascii=True),
+                metadata_json=_review_metadata(row),
             )
             title = row.get("matched_title") or row["candidate_title"]
             existing_title = db.find_collection_item_by_title(

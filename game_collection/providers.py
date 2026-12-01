@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import os
 import urllib.parse
-import urllib.request
 from datetime import UTC, datetime
 from dataclasses import dataclass
 from typing import Any, Protocol
+
+from .url_security import read_http_json
 
 
 class ProviderError(RuntimeError):
@@ -40,26 +41,29 @@ def _igdb_cover_url(image_id: str) -> str:
 
 
 def _get_json(url: str) -> dict[str, Any]:
-    request = urllib.request.Request(url, headers={"User-Agent": "game-collection/0.1"})
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.URLError as exc:
+        payload = read_http_json(
+            url,
+            headers={"User-Agent": "game-collection/0.1"},
+            timeout=20,
+        )
+        if not isinstance(payload, dict):
+            raise ProviderError("Metadata response was not a JSON object.")
+        return payload
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise ProviderError(f"Metadata request failed: {exc}") from exc
 
 
 def _post_json(url: str, *, data: bytes | str | None = None, headers: dict[str, str] | None = None) -> Any:
-    encoded_data = data.encode("utf-8") if isinstance(data, str) else data
-    request = urllib.request.Request(
-        url,
-        data=encoded_data,
-        headers={"User-Agent": "game-collection/0.1", **(headers or {})},
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.URLError as exc:
+        return read_http_json(
+            url,
+            data=data,
+            headers={"User-Agent": "game-collection/0.1", **(headers or {})},
+            method="POST",
+            timeout=20,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise ProviderError(f"Metadata request failed: {exc}") from exc
 
 

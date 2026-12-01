@@ -62,6 +62,7 @@ SELECT
     g.developer,
     g.publisher,
     g.description,
+    g.metadata_json,
     ci.acquisition_status,
     ci.created_at AS collection_created_at,
     ci.updated_at AS collection_updated_at,
@@ -244,8 +245,8 @@ def list_collection(conn: sqlite3.Connection) -> Iterable[sqlite3.Row]:
         SELECT
             collection_item_id, game_id, title, platform, acquisition_status,
             latest_play_status, provider, provider_game_id, release_date,
-            developer, publisher, description, cover_url, collection_created_at,
-            collection_updated_at
+            developer, publisher, description, metadata_json, cover_url,
+            collection_created_at, collection_updated_at
         FROM collection_summary
         ORDER BY title COLLATE NOCASE, platform COLLATE NOCASE
         """
@@ -306,6 +307,24 @@ def update_game_metadata(
         WHERE id = ?
         """,
         (title, platform, release_date, developer, publisher, description, cover_url, game_id),
+    )
+
+
+def update_game_metadata_json(
+    conn: sqlite3.Connection,
+    *,
+    game_id: int,
+    metadata_json: str,
+) -> None:
+    conn.execute(
+        """
+        UPDATE games
+        SET
+            metadata_json = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (metadata_json, game_id),
     )
 
 

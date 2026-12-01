@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import csv
 import re
-import urllib.request
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
 from .cover_cache import CoverIndexEntry, slugify
 from .providers import GameMatch
+from .url_security import read_public_csv, validate_http_url
 
 
 BARCODE_CATALOG_PATH = Path("review/barcodes/catalog.csv")
@@ -296,6 +297,10 @@ def barcode_cache_statuses(platforms: list[str]) -> dict[str, int]:
 def _read_barcode_sources(path: str | Path) -> list[BarcodeCatalogEntry]:
     if isinstance(path, str) and _is_url(path):
         return _read_external_barcode_catalog_from_text(_read_url_text(path))
+    if isinstance(path, str):
+        parsed = urllib.parse.urlparse(path)
+        if parsed.scheme:
+            validate_http_url(path)
     path = Path(path)
     if path.is_dir():
         entries: list[BarcodeCatalogEntry] = []
@@ -310,9 +315,11 @@ def _is_url(value: str) -> bool:
 
 
 def _read_url_text(url: str) -> str:
-    request = urllib.request.Request(url, headers={"User-Agent": "game-collection/0.1"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return response.read().decode("utf-8-sig")
+    return read_public_csv(
+        url,
+        headers={"User-Agent": "game-collection/0.1"},
+        timeout=30,
+    )
 
 
 def _read_external_barcode_catalog(path: Path) -> list[BarcodeCatalogEntry]:

@@ -40,6 +40,74 @@ class WebImportTests(unittest.TestCase):
             self.assertEqual(collection_rows[0]["latest_play_status"], "completed")
             self.assertEqual(collection_rows[0]["acquisition_status"], "would_sell")
 
+    def test_import_accepted_rows_uses_source_identity_when_provider_id_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "collection.sqlite3"
+            rows = [
+                {
+                    "candidate_title": "Hades",
+                    "matched_title": "Hades",
+                    "platform": "Xbox Series X|S",
+                    "acquisition_status": "owned",
+                    "play_status": "unplayed",
+                    "provider": "igdb",
+                    "provider_game_id": "",
+                    "source_provider": "pricecharting-public",
+                    "source_id": "https://www.pricecharting.com/game/xbox-series-x/hades?q=710425597879",
+                    "barcode": "710425597879",
+                    "decision": "accept",
+                }
+            ]
+
+            imported, skipped = import_accepted_rows(
+                db_path=db_path,
+                rows=rows,
+                status="owned",
+                played="unplayed",
+                skip_existing=True,
+            )
+
+            self.assertEqual(imported, 1)
+            self.assertEqual(skipped, 0)
+            with db.connect(db_path) as conn:
+                collection_rows = list(db.list_collection(conn))
+            self.assertEqual(collection_rows[0]["title"], "Hades")
+            self.assertEqual(collection_rows[0]["provider"], "pricecharting-public")
+            self.assertEqual(
+                collection_rows[0]["provider_game_id"],
+                "https://www.pricecharting.com/game/xbox-series-x/hades?q=710425597879",
+            )
+
+    def test_import_accepted_rows_preserves_local_cover_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "collection.sqlite3"
+            rows = [
+                {
+                    "candidate_title": "Doom",
+                    "matched_title": "Doom",
+                    "platform": "Xbox One",
+                    "provider": "igdb",
+                    "provider_game_id": "7351",
+                    "decision": "accept",
+                    "notes": "barcode=123456789012; cover_path=review/cover-indexes/igdb/xbox-one/covers/7351.jpg",
+                }
+            ]
+
+            imported, skipped = import_accepted_rows(
+                db_path=db_path,
+                rows=rows,
+                status="owned",
+                played="unplayed",
+                skip_existing=True,
+            )
+
+            self.assertEqual(imported, 1)
+            self.assertEqual(skipped, 0)
+            with db.connect(db_path) as conn:
+                row = next(iter(db.list_collection(conn)))
+            self.assertIn("cover_path", row["metadata_json"])
+            self.assertIn("review/cover-indexes/igdb/xbox-one/covers/7351.jpg", row["metadata_json"])
+
     def test_find_duplicate_accepted_rows_matches_existing_title_and_platform(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "collection.sqlite3"

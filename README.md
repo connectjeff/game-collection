@@ -42,6 +42,8 @@ IGDB_CLIENT_SECRET=your_client_secret_here
 
 Do not commit `.env`.
 
+If a local `.env` contains real API credentials, treat it as secret material even though git ignores it. Rotate the values if the file is ever copied into logs, screenshots, shared archives, or a synced folder you do not fully control.
+
 ## Web Workflow
 
 1. Start the web app with `game-collection serve --host 0.0.0.0 --port 8765`.

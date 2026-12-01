@@ -14,6 +14,7 @@ from unittest.mock import patch
 from game_collection import db
 from game_collection.barcode_match import BarcodeCatalogEntry
 from game_collection.cover_cache import CoverIndexEntry
+from game_collection.library_art import LibraryArtBackfillResult
 from game_collection.providers import GameMatch
 from game_collection.web import CollectionHandler, _apply_cover_entry_to_row, _layout
 
@@ -100,6 +101,15 @@ class WebIngestTests(unittest.TestCase):
         self.assertIn("installResponsiveTables", page)
         self.assertIn("installServiceWorker", page)
 
+    def test_layout_includes_working_indicators(self) -> None:
+        page = _layout("Game Collection", "<h1>Library</h1>").decode("utf-8")
+
+        self.assertIn('class="working-overlay"', page)
+        self.assertIn("installWorkingIndicators", page)
+        self.assertIn("startWorking", page)
+        self.assertIn("button-spinner", page)
+        self.assertIn("match-control.is-loading", page)
+
     def test_app_assets_are_served_for_mobile_home_screen(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "collection.sqlite3"
@@ -126,6 +136,63 @@ class WebIngestTests(unittest.TestCase):
         self.assertEqual(icon_type, "image/png")
         self.assertTrue(icon.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertIn("CACHE_NAME", worker)
+
+    def test_health_endpoint_reports_live_service(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "collection.sqlite3"
+            handler = type("TestCollectionHandler", (CollectionHandler,), {"db_path": db_path})
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/healthz", timeout=10) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+                content_type = response.headers["Content-Type"]
+                cache_control = response.headers["Cache-Control"]
+
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["app"], "game-collection")
+        self.assertEqual(content_type, "application/json; charset=utf-8")
+        self.assertEqual(cache_control, "no-store")
+
+    def test_library_cards_keep_consistent_swipe_tile_geometry(self) -> None:
+        page = _layout("Game Collection", "<h1>Library</h1>").decode("utf-8")
+
+        self.assertIn("align-items: start;", page)
+        self.assertIn("width: 154px;", page)
+        self.assertIn("max-width: 154px;", page)
+        self.assertIn("contain: layout paint;", page)
+        self.assertIn("width: 132px;", page)
+        self.assertIn("max-height: 48px;", page)
+        self.assertIn("overflow: hidden;", page)
+
+    def test_long_running_forms_describe_working_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "collection.sqlite3"
+            db.init_db(db_path)
+            with db.connect(db_path) as conn:
+                game_id = db.upsert_game(
+                    conn,
+                    provider="fake",
+                    provider_game_id="doom",
+                    title="Doom",
+                    platform="Xbox One",
+                )
+                db.add_collection_item(conn, game_id=game_id)
+
+            handler = type("TestCollectionHandler", (CollectionHandler,), {"db_path": db_path})
+            cache_body = handler._cache_settings(handler)
+            ingest_body = handler._ingest_form(handler)
+            detail_body = handler._game_detail(handler, game_id)
+
+        self.assertIn('data-working-label="Building caches..."', cache_body)
+        self.assertIn('data-working-label="Fetching barcode sources..."', cache_body)
+        self.assertIn('data-working-label="Refreshing library art..."', cache_body)
+        self.assertIn('data-working-label="Scanning barcode..."', ingest_body)
+        self.assertIn('data-working-label="Deleting game..."', detail_body)
+        self.assertIn('data-working-label="Saving game..."', detail_body)
 
     def test_library_browser_renders_swipe_shelves_and_metadata_filters(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,6 +237,30 @@ class WebIngestTests(unittest.TestCase):
         self.assertIn("2020s Releases", body)
         self.assertIn("https://example.test/metroid.jpg", body)
         self.assertNotIn('aria-label="Clear search and filters"', body)
+
+    def test_library_browser_uses_local_cover_path_when_cover_url_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "collection.sqlite3"
+            db.init_db(db_path)
+            with db.connect(db_path) as conn:
+                game_id = db.upsert_game(
+                    conn,
+                    provider="igdb",
+                    provider_game_id="doom",
+                    title="Doom",
+                    platform="Xbox One",
+                    metadata_json=json.dumps(
+                        {"cover_path": "review/cover-indexes/igdb/xbox-one/covers/7351.jpg"},
+                        ensure_ascii=True,
+                    ),
+                )
+                db.add_collection_item(conn, game_id=game_id)
+
+            handler = type("TestCollectionHandler", (CollectionHandler,), {"db_path": db_path})
+            body = handler._collection(handler, "")
+
+        self.assertIn("/media?path=review/cover-indexes/igdb/xbox-one/covers/7351.jpg", body)
+        self.assertNotIn('<div class="poster-fallback">Doom</div>', body)
 
     def test_library_browser_filters_by_platform_and_publisher(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -374,6 +465,9 @@ class WebIngestTests(unittest.TestCase):
         self.assertNotIn("<dt>Cover URL</dt>", detail)
         self.assertIn("<dt>Release date</dt><dd>2002-11-17</dd>", detail)
         self.assertIn("<dt>Description</dt><dd>Explore Tallon IV.</dd>", detail)
+        self.assertIn("Platform", detail)
+        self.assertIn('select name="platform"', detail)
+        self.assertIn('<option value="Nintendo GameCube" selected>Nintendo GameCube</option>', detail)
         self.assertIn("Collection State", detail)
         self.assertIn("Played State", detail)
         self.assertNotIn("Condition notes", detail)
@@ -388,34 +482,62 @@ class WebIngestTests(unittest.TestCase):
         self.assertIn("0 shown from 0 collection item(s).", redirected_body)
         self.assertEqual(rows, [])
 
-    def test_library_art_refresh_updates_games_missing_cover_art(self) -> None:
+    def test_game_detail_can_refine_platform_selection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            db_path = root / "collection.sqlite3"
+            db_path = Path(tmp) / "collection.sqlite3"
             db.init_db(db_path)
             with db.connect(db_path) as conn:
                 game_id = db.upsert_game(
                     conn,
                     provider="igdb",
-                    provider_game_id="366878",
-                    title="Super Mario Galaxy + Super Mario Galaxy 2",
-                    platform="Nintendo Switch",
-                    cover_url=None,
+                    provider_game_id="7351",
+                    title="Doom",
+                    platform="PlayStation 4, PC (Microsoft Windows), Xbox One",
+                    release_date="2016-05-12",
+                    description="Rip and tear.",
                 )
-                db.add_collection_item(conn, game_id=game_id)
-            entry = CoverIndexEntry(
-                provider="igdb",
-                provider_game_id="366878",
-                title="Super Mario Galaxy + Super Mario Galaxy 2",
-                platform="Nintendo Switch",
-                release_date="2025-10-02",
-                developer="Nintendo Software Technology",
-                publisher="Nintendo",
-                description="Travel the stars with Mario.",
-                cover_url="https://images.igdb.com/igdb/image/upload/t_cover_big/coavv6.jpg",
-                cover_path=root / "covers" / "366878.jpg",
-            )
+                item_id = db.add_collection_item(conn, game_id=game_id)
             handler = type("TestCollectionHandler", (CollectionHandler,), {"db_path": db_path})
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/games/{game_id}", timeout=10) as response:
+                detail = response.read().decode("utf-8")
+
+            form = urllib.parse.urlencode(
+                {
+                    "game_id": str(game_id),
+                    "platform": "Xbox One",
+                    "acquisition_status": "owned",
+                    "play_status": "unplayed",
+                }
+            ).encode("utf-8")
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/items/{item_id}/collection",
+                data=form,
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                status = response.status
+
+            with db.connect(db_path) as conn:
+                row = db.get_game_detail(conn, game_id=game_id)
+
+        self.assertIn('<option value="Xbox One">Xbox One</option>', detail)
+        self.assertIn('<option value="PlayStation 4">PlayStation 4</option>', detail)
+        self.assertEqual(status, 200)
+        self.assertEqual(row["platform"], "Xbox One")
+        self.assertEqual(row["title"], "Doom")
+        self.assertEqual(row["description"], "Rip and tear.")
+
+    def test_library_art_refresh_updates_games_missing_cover_art(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            handler = type("TestCollectionHandler", (CollectionHandler,), {"db_path": root / "collection.sqlite3"})
             server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -427,20 +549,14 @@ class WebIngestTests(unittest.TestCase):
                 data=b"",
                 method="POST",
             )
-            with (
-                patch("game_collection.web.get_provider", return_value=FakeProvider()),
-                patch("game_collection.web.find_or_fetch_cover_entry_for_title", return_value=entry) as refresh,
-                patch("game_collection.web.platform_cache_statuses", return_value=[]),
-            ):
-                with urllib.request.urlopen(request, timeout=10) as response:
-                    html = response.read().decode("utf-8")
+            result = LibraryArtBackfillResult(checked=3, updated=2, skipped_existing=4, missed=["Missing Game"])
+            with patch("game_collection.web.backfill_library_art", return_value=result) as refresh:
+                with patch("game_collection.web.platform_cache_statuses", return_value=[]):
+                    with urllib.request.urlopen(request, timeout=10) as response:
+                        html = response.read().decode("utf-8")
 
-            with db.connect(db_path) as conn:
-                row = db.get_game_detail(conn, game_id=game_id)
-
-        self.assertIn("updated 1", html)
+        self.assertIn("checked 3, updated 2, skipped 4 with existing art; missed 1", html)
         refresh.assert_called_once()
-        self.assertEqual(row["cover_url"], "https://images.igdb.com/igdb/image/upload/t_cover_big/coavv6.jpg")
 
     def test_barcode_source_post_downloads_and_rebuilds_caches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

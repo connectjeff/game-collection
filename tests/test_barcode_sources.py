@@ -145,6 +145,13 @@ class BarcodeSourceTests(unittest.TestCase):
         self.assertEqual(len(entries), 2)
         self.assertEqual({entry.platform for entry in entries}, {"Nintendo Switch", "Xbox Series X|S"})
 
+    def test_download_csv_url_rejects_non_http_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "source.csv"
+
+            with self.assertRaises(Exception):
+                download_csv_url(out, url="file:///etc/passwd")
+
 
 if __name__ == "__main__":
     unittest.main()

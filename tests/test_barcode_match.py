@@ -161,6 +161,10 @@ class BarcodeMatchTests(unittest.TestCase):
         self.assertEqual(len(cached), 1)
         self.assertEqual(cached[0].barcode, "045496905651")
 
+    def test_rejects_non_http_external_barcode_source(self) -> None:
+        with self.assertRaises(ValueError):
+            build_barcode_cache(source_paths=["file:///etc/passwd"])
+
     def test_builds_cache_from_pricecharting_style_csv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
