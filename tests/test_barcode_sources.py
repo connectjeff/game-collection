@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from game_collection.barcode_match import read_barcode_catalog
 from game_collection.barcode_sources import (
+    BarcodeSourceError,
     download_csv_url,
     download_open_products_facts_products,
     download_upcdev_products,
@@ -18,6 +19,16 @@ from game_collection.barcode_sources import (
 
 
 class BarcodeSourceTests(unittest.TestCase):
+    def test_rejects_non_public_csv_url_hosts(self) -> None:
+        for url in (
+            "http://127.0.0.1/source.csv",
+            "http://[::1]/source.csv",
+            "file:///tmp/source.csv",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(BarcodeSourceError):
+                    download_csv_url(Path("/tmp/source.csv"), url=url)
+
     def test_downloads_wikidata_video_game_barcodes(self) -> None:
         payload = {
             "results": {

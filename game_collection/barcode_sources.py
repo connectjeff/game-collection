@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import csv
+import http.client
+import ipaddress
 import json
 import re
+import socket
+import ssl
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -26,6 +30,102 @@ OPEN_PRODUCTS_FACTS_BASE_URL = "https://world.openproductsfacts.org/api/v2"
 
 class BarcodeSourceError(RuntimeError):
     pass
+
+
+class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise BarcodeSourceError("CSV URL redirects are not allowed.")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int | None, pinned_ip: str, timeout: float):
+        super().__init__(pinned_ip, port, timeout=timeout)
+        self._pinned_host = host
+
+    def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
+        super().putrequest(method, url, skip_host=True, skip_accept_encoding=skip_accept_encoding)
+        self.putheader("Host", self._pinned_host)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int | None, pinned_ip: str, timeout: float, context: ssl.SSLContext):
+        super().__init__(pinned_ip, port, timeout=timeout, context=context)
+        self._pinned_host = host
+        self._tunnel_host = None
+
+    def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
+        super().putrequest(method, url, skip_host=True, skip_accept_encoding=skip_accept_encoding)
+        self.putheader("Host", self._pinned_host)
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._pinned_host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, hostname: str, port: int | None, pinned_ip: str):
+        super().__init__()
+        self.hostname = hostname
+        self.port = port
+        self.pinned_ip = pinned_ip
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda host, port, timeout, **kwargs: _PinnedHTTPConnection(
+                self.hostname,
+                self.port or port,
+                self.pinned_ip,
+                timeout,
+            ),
+            req,
+        )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, hostname: str, port: int | None, pinned_ip: str):
+        super().__init__()
+        self.hostname = hostname
+        self.port = port
+        self.pinned_ip = pinned_ip
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, port, timeout, context=None, check_hostname=None, **kwargs: _PinnedHTTPSConnection(
+                self.hostname,
+                self.port or port,
+                self.pinned_ip,
+                timeout,
+                context or ssl.create_default_context(),
+            ),
+            req,
+            context=self._context,
+        )
+
+
+def _validate_public_http_url(url: str) -> urllib.parse.SplitResult:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise BarcodeSourceError("CSV URL is invalid.") from exc
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise BarcodeSourceError("CSV URL must use HTTP or HTTPS.")
+    if not parsed.hostname or parsed.username or parsed.password:
+        raise BarcodeSourceError("CSV URL must contain a public hostname.")
+
+    try:
+        addresses = {address[4][0] for address in socket.getaddrinfo(parsed.hostname, parsed.port)}
+    except (socket.gaierror, OSError) as exc:
+        raise BarcodeSourceError("CSV URL hostname could not be resolved.") from exc
+    if not addresses:
+        raise BarcodeSourceError("CSV URL hostname could not be resolved.")
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError as exc:
+            raise BarcodeSourceError("CSV URL hostname resolved to an invalid address.") from exc
+        if not ip.is_global:
+            raise BarcodeSourceError("CSV URL must not point to a non-public address.")
+    return parsed
 
 
 def download_wikidata_video_game_barcodes(
@@ -191,6 +291,9 @@ def _get_json(url: str) -> dict[str, Any]:
 
 
 def _read_url_text(url: str) -> str:
+    parsed = _validate_public_http_url(url)
+    addresses = {address[4][0] for address in socket.getaddrinfo(parsed.hostname, parsed.port)}
+    pinned_ip = next(iter(addresses))
     request = urllib.request.Request(
         url,
         headers={
@@ -199,9 +302,15 @@ def _read_url_text(url: str) -> str:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        handlers = [_RejectRedirectHandler()]
+        if parsed.scheme.lower() == "https":
+            handlers.append(_PinnedHTTPSHandler(parsed.hostname, parsed.port, pinned_ip))
+        else:
+            handlers.append(_PinnedHTTPHandler(parsed.hostname, parsed.port, pinned_ip))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(request, timeout=60) as response:
             return response.read().decode("utf-8-sig")
-    except OSError as exc:
+    except (OSError, BarcodeSourceError) as exc:
         raise BarcodeSourceError(f"Barcode CSV request failed: {url}") from exc
 
 

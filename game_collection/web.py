@@ -1842,6 +1842,22 @@ class CollectionHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.parse_qs(data, keep_blank_values=True)
         return {key: values[-1] for key, values in parsed.items()}
 
+    def _validate_same_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        referer = self.headers.get("Referer")
+        source = origin or referer
+        if not source:
+            return True
+        try:
+            parsed = urllib.parse.urlsplit(source)
+            host = parsed.netloc.lower()
+        except ValueError:
+            return False
+        expected = self.headers.get("Host", "").lower()
+        if parsed.scheme not in {"http", "https"}:
+            return False
+        return host == expected
+
     def _multipart_form(self) -> tuple[dict[str, str], list[dict[str, Any]]]:
         content_type = self.headers.get("Content-Type", "")
         length = int(self.headers.get("Content-Length", "0"))
@@ -1921,6 +1937,9 @@ class CollectionHandler(BaseHTTPRequestHandler):
         self._send_html("Not Found", _simple_page("Missing Route", "Not Found", "That page does not exist."), HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if not self._validate_same_origin():
+            self.send_error(HTTPStatus.FORBIDDEN, "Cross-origin request rejected")
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/ingest":
             self._handle_ingest_upload()

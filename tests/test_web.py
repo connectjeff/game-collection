@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -67,6 +68,28 @@ def multipart_body(filenames: list[str] | None = None) -> tuple[bytes, str]:
 
 
 class WebIngestTests(unittest.TestCase):
+    def test_post_rejects_cross_origin_request(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "collection.sqlite3"
+            db.init_db(db_path)
+            handler = type("TestCollectionHandler", (CollectionHandler,), {"db_path": db_path})
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            url = f"http://127.0.0.1:{server.server_port}/items/1/delete"
+            request = urllib.request.Request(
+                url,
+                data=b"",
+                method="POST",
+                headers={"Origin": "https://attacker.example"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(request, timeout=10)
+
+        self.assertEqual(raised.exception.code, 403)
     def test_layout_includes_ios_home_screen_metadata(self) -> None:
         page = _layout("Game Collection", "<h1>Library</h1>").decode("utf-8")
 
